@@ -379,7 +379,7 @@
     <div class="hint" style="margin:8px 0 0">起點之後的 K 線會全部隱藏，按「下一根」或播放才會一根一根出現。</div>
     <div class="row"><button class="pri" id="n_ok">建立並開始</button></div>
     <h4>已存的回測（存在這支手機，下次打開會接著上次的位置）</h4>
-    <div class="row" style="flex-wrap:wrap"><button id="sx_out">匯出全部回測</button><button id="sx_in">匯入回測…</button><input type="file" id="sx_file" accept=".json,application/json" hidden><button id="dx_btn">K 線資料…</button></div><div class="hint">App 版本：pwa-2026-11-08a</div>
+    <div class="row" style="flex-wrap:wrap"><button id="sx_out">匯出全部回測</button><button id="sx_in">匯入回測…</button><input type="file" id="sx_file" accept=".json,application/json" hidden><button id="dx_btn">K 線資料…</button></div><div class="hint">App 版本：pwa-2026-12-11a</div>
     <table id="seslist"></table>
   </div>
 </div>
@@ -2818,5 +2818,443 @@ window.NQ_DATA.whenReady().then(NQ_init);
 })();
 </script>
 
+<script>
+// ============================================================================
+// AI 操作介面（window.NQ ＋ 畫面上的「🤖 AI」指令列）
+// 只給「已經出現」的資料：K 線、KZ、OB 都用目前回測位置（S.cur）以前的資料，不會看到未來。
+// 每個指令同時有 JS 版（await NQ.xxx() → 物件）和文字版（指令列打字 → 純文字結果）。
+// ============================================================================
+(function () {
+  const TFS = { "1m": 1, "2m": 2, "3m": 3, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "45m": 45, "1h": 60, "2h": 120, "4h": 240, "1d": 1440, "1w": 10080 };
+  const TFN = Object.fromEntries(Object.entries(TFS).map(([k, v]) => [v, k]));
+  const WD = ["日", "一", "二", "三", "四", "五", "六"];
+  const tstr = t => t == null ? null : fT(t);                                     // 紐約時間 "YYYY-MM-DD HH:MM"
+  const wds = t => "週" + WD[dt(t).getUTCDay()];
+  const p2 = x => x == null ? null : +(+x).toFixed(2);
+  const strip = s => String(s).replace(/<[^>]*>/g, "");
+  const parseT = s => { const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})$/.exec(String(s).trim()); return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5]) / 1000 : null; };
+  const parseTf = v => { if (v == null) return null; const s = String(v).toLowerCase(); if (TFS[s]) return TFS[s]; const n = +s; return TFN[n] ? n : null; };
+  const need = () => { if (!S) throw new Error("還沒有開啟回測：先用 new 建立（例：new random）"); };
+  const busy = () => { if (playing) setPlaying(false); };
+  async function toEnd() { if (!tail) await load(); }
+
+  // 收集操作中出現的提示訊息（成交、停損、停利、換月…）
+  let events = null;
+  const _toast = toast;
+  window.toast = toast = function (msg, ms) { if (events) events.push(strip(msg)); return _toast(msg, ms); };
+  // 持倉的備註在平倉時帶到交易紀錄
+  const _closePos = closePos;
+  window.closePos = closePos = function (...a) { const note = S && S.pos && S.pos.note; const tr = _closePos.apply(this, a); if (note && !tr.note) tr.note = note; return tr; };
+  async function withEvents(fn) { events = []; try { const r = await fn(); return Object.assign(r || {}, { events: events.slice() }); } finally { events = null; } }
+
+  // ---------------- 讀取 ----------------
+  function posInfo() {
+    const p = S.pos; if (!p) return null;
+    const pv = PV[S.settings.inst], pts = (S.px - p.entry) * p.dir, risk = p.sl0 != null ? Math.abs(p.entry - p.sl0) : null;
+    return { side: p.dir > 0 ? "long" : "short", qty: p.qty, entry: p2(p.entry), time_in: tstr(p.t_in), sl: p.sl, tp: p.tp, sl0: p.sl0,
+      upnl: Math.round(pts * pv * p.qty), pts: p2(pts), R: risk ? p2(pts / risk) : null, mae: p2(p.mae), mfe: p2(p.mfe), note: p.note || "" };
+  }
+  function ordInfo() {
+    const o = S.order; if (!o) return null;
+    return { side: o.dir > 0 ? "buy" : "sell", qty: o.qty, price: o.price, type: o.kind === "limit" ? "limit" : "stop", sl: o.sl, tp: o.tp };
+  }
+  function state() {
+    need();
+    const st = S.settings, net = S.trades.reduce((s, x) => s + x.pnl, 0), pi = posInfo();
+    return { session: S.name, id: S.id, time: tstr(nowT()), weekday: wds(nowT()), phase: S.peek ? "open_only" : "bar_closed", tf: TFN[tf] || tf + "m",
+      price: p2(S.px), contract: contracts[S.k] || null, inst: st.inst, point_value: PV[st.inst], commission: st.comm, slippage_ticks: st.slip,
+      balance_start: st.balance, balance: Math.round(st.balance + net), equity: Math.round(st.balance + net + (pi ? pi.upnl : 0)),
+      trades: S.trades.length, position: pi, order: ordInfo() };
+  }
+  async function getBars(n = 50, tfArg) {
+    need(); await toEnd();
+    n = Math.max(1, Math.min(2000, Math.round(+n || 50)));
+    const T = tfArg == null ? tf : parseTf(tfArg);
+    if (!T) throw new Error("週期寫錯：用 1m 2m 3m 5m 10m 15m 30m 45m 1h 2h 4h 1d 1w");
+    let rows, peek = null;
+    if (T === tf) rows = bars.slice(-n).map(b => [b.time, b.open, b.high, b.low, b.close]);
+    else {
+      const d = await (await fetch("/api/bars?" + new URLSearchParams({ tf: T, adj, sess: sessOnly ? 1 : 0, cur: S.cur, limit: n }))).json();
+      rows = d.t.map((t, i) => [t, d.o[i], d.h[i], d.l[i], d.c[i]]);
+      if (S.peek) peek = { time: tstr(S.peek.t), open: p2(S.peek.px) };
+    }
+    const out = rows.map(([t, o, h, l, c]) => ({ t: tstr(t), o: p2(o), h: p2(h), l: p2(l), c: p2(c) }));
+    const last = rows[rows.length - 1];
+    if (last) {
+      if (T === tf && S.peek && last[0] === S.peek.bar.time) out[out.length - 1].status = "open_only";
+      else if (T < 1440 && S.cur + 60 < last[0] + T * 60) out[out.length - 1].status = "forming";
+    }
+    return { tf: TFN[T], now: tstr(nowT()), bars: out, next_open: peek };
+  }
+
+  // ---------------- 時間前進 ----------------
+  async function stepFull(n) {
+    const u = S.settings.unit; S.settings.unit = "tf";
+    let k = 0;
+    try { for (; k < n; k++) { if (!(await step({}))) break; } } finally { S.settings.unit = u; }
+    return k;
+  }
+  async function next(n = 1) {
+    need(); busy(); await toEnd();
+    n = Math.max(1, Math.min(500, Math.round(+n || 1)));
+    return withEvents(async () => { const k = await stepFull(n); return { moved: k, state: state() }; });
+  }
+  async function open() {
+    need(); busy(); await toEnd();
+    if (S.peek) return { moved: 0, note: "已經是只有開盤價的狀態，用 next 出整根", state: state() };
+    return withEvents(async () => {
+      const pk = S.settings.peekOpen, u = S.settings.unit; S.settings.peekOpen = true; S.settings.unit = "tf";
+      try { await step({ manual: true }); } finally { S.settings.peekOpen = pk; S.settings.unit = u; }
+      return { moved: 1, open_only: !!S.peek, note: S.peek ? null : "目前這根還沒走完，這一步是把它補完（沒有新的一根）", state: state() };
+    });
+  }
+  async function goTo(s) {
+    need(); busy(); await toEnd();
+    const t = typeof s === "number" ? s : parseT(s);
+    if (t == null) throw new Error("時間格式：YYYY-MM-DD HH:MM（紐約時間）");
+    if (t <= nowT()) throw new Error("只能往後快轉（回測不能倒退）");
+    return withEvents(async () => { const ok = await step({ to: t }); return { ok: ok !== false, state: state() }; });
+  }
+  async function nextSession() {
+    need();
+    let t = Math.floor(S.cur / 86400) * 86400 + 18 * 3600;
+    if (t <= S.cur + 60) t += 86400;
+    while ([5, 6].includes(dt(t).getUTCDay())) t += 86400;
+    return goTo(t - 60);
+  }
+  async function nextKZ() {
+    need(); busy(); await toEnd();
+    const ses = KZ.kz.map((z, i) => z.on ? `${i}:${z.ses}` : null).filter(Boolean).join(",");
+    const d = await (await fetch("/api/nextkz?" + new URLSearchParams({ tf: Math.min(tf, 240), adj, sess: 0, cur: S.cur, ses }))).json();
+    if (!d.t) throw new Error("後面找不到 KZ 被破的地方");
+    const r = await goTo(d.t);
+    const z = KZ.kz[d.kz];
+    r.hit = { kz: z ? z.name : "KZ", side: d.up ? "high" : "low", price: p2(d.p), time: tstr(d.t) };
+    return r;
+  }
+  async function setTimeframe(v) {
+    need(); const T = parseTf(v); if (!T) throw new Error("週期寫錯：用 1m 2m 3m 5m 10m 15m 30m 45m 1h 2h 4h 1d 1w");
+    if (S.peek && T !== tf) throw new Error("只有開盤價的時候不能換週期：先 next 出整根");
+    if (T !== tf) { tf = T; paint(); saveSession(); await load(); }
+    return { tf: TFN[tf] };
+  }
+
+  // ---------------- 下單 ----------------
+  const chkPx = (v, nm) => { if (v == null) return null; const x = rnd(+v); if (!(x > 0)) throw new Error(`${nm} 價格不對`); return x; };
+  function checkSide(dir, sl, tp, ref) {
+    if (sl != null && (dir > 0 ? sl >= ref : sl <= ref)) throw new Error(`停損 ${sl} 在${dir > 0 ? "進場價之上" : "進場價之下"}，會馬上出場`);
+    if (tp != null && (dir > 0 ? tp <= ref : tp >= ref)) throw new Error(`停利 ${tp} 在${dir > 0 ? "進場價之下" : "進場價之上"}，方向錯了`);
+  }
+  async function market(dir, qty = 1, o = {}) {
+    need(); busy(); await toEnd();
+    qty = Math.max(1, Math.round(+qty || 1));
+    const sl = chkPx(o.sl, "停損"), tp = chkPx(o.tp, "停利");
+    if (!S.pos || S.pos.dir === dir) checkSide(dir, sl, tp, S.px);
+    return withEvents(async () => {
+      const r = execute(dir, qty, rnd(S.px + dir * slipPx()), nowT(), S.k, "市價");
+      for (const m of r.msgs) toast(m);
+      if (S.pos && S.pos.dir === dir) {
+        if (sl != null) setSlTp("pos", "sl", sl);
+        if (tp != null) setSlTp("pos", "tp", tp);
+        if (o.note) S.pos.note = (S.pos.note ? S.pos.note + "｜" : "") + o.note;
+      }
+      afterTrade(r.closed.length > 0);
+      return { state: state() };
+    });
+  }
+  async function order(dir, qty, price, o = {}) {
+    need(); busy(); await toEnd();
+    qty = Math.max(1, Math.round(+qty || 1)); price = chkPx(price, "掛單");
+    if (price === S.px) throw new Error("掛單價等於現價：直接用 buy / sell");
+    const sl = chkPx(o.sl, "停損"), tp = chkPx(o.tp, "停利");
+    checkSide(dir, sl, tp, price);
+    if (S.order) toast("原本的掛單已取消，換成新的");
+    S.order = { dir, qty, price, kind: orderKind(dir, price), sl, tp, t: nowT() };
+    orderNote = o.note || null;
+    afterTrade();
+    return { order: ordInfo(), state: state() };
+  }
+  // 掛單成交時把掛單的備註帶到持倉
+  let orderNote = null;
+  const _execute = execute;
+  window.execute = execute = function (dir, qty, px, t, k, how) {
+    const r = _execute.apply(this, arguments);
+    if ((how === "限價" || how === "停損單") && orderNote && !S.order && S.pos && S.pos.dir === dir) { S.pos.note = (S.pos.note ? S.pos.note + "｜" : "") + orderNote; orderNote = null; }
+    return r;
+  };
+  function cancel() { need(); if (!S.order) throw new Error("沒有掛單"); S.order = null; orderNote = null; afterTrade(); return { state: state() }; }
+  function setLevel(which, v) {
+    need();
+    const tgt = S.pos ? "pos" : S.order ? "order" : null;
+    if (!tgt) throw new Error("沒有持倉或掛單");
+    const o = tgt === "pos" ? S.pos : S.order, ref = tgt === "pos" ? S.px : o.price;
+    const x = v == null || v === "none" || v === "" ? null : chkPx(v, which === "sl" ? "停損" : "停利");
+    if (x != null) checkSide(o.dir, which === "sl" ? x : null, which === "tp" ? x : null, ref);
+    setSlTp(tgt, which, x); afterTrade();
+    return { state: state() };
+  }
+  function breakeven() { need(); if (!S.pos) throw new Error("沒有持倉"); return setLevel("sl", S.pos.entry); }
+  async function close(qty) {
+    need(); busy();
+    if (!S.pos) throw new Error("沒有持倉");
+    return withEvents(async () => {
+      const q = qty == null ? S.pos.qty : Math.max(1, Math.min(S.pos.qty, Math.round(+qty)));
+      const tr = closePos(rnd(S.px - S.pos.dir * slipPx()), nowT(), "手動", q);
+      toast(`平倉 ${q} 口 ${money(Math.round(tr.pnl))}`); afterTrade(true);
+      return { trade: trInfo(tr), state: state() };
+    });
+  }
+  function note(text) {
+    need(); text = String(text || "").trim(); if (!text) throw new Error("備註是空的");
+    if (S.pos) { S.pos.note = (S.pos.note ? S.pos.note + "｜" : "") + text; saveSession(); return { to: "position", note: S.pos.note }; }
+    const tr = S.trades[S.trades.length - 1]; if (!tr) throw new Error("沒有持倉也沒有交易紀錄");
+    tr.note = (tr.note ? tr.note + "｜" : "") + text; saveSession(); renderTrades();
+    return { to: "trade #" + tr.id, note: tr.note };
+  }
+
+  // ---------------- 紀錄與統計 ----------------
+  const trInfo = x => ({ id: x.id, side: x.dir > 0 ? "long" : "short", qty: x.qty, time_in: tstr(x.t_in), entry: p2(x.p_in), time_out: tstr(x.t_out), exit: p2(x.p_out),
+    reason: x.reason, sl0: x.sl0, tp0: x.tp0, pts: x.pts, R: x.R, pnl: Math.round(x.pnl), mae: x.mae, mfe: x.mfe, minutes: Math.round((x.t_out - x.t_in) / 60), note: x.note || "" });
+  function trades(n = 20) { need(); return { total: S.trades.length, trades: S.trades.slice(-Math.max(1, +n || 20)).map(trInfo) }; }
+  function stats() {
+    need(); const s = calcStats(S.trades, S.settings.balance), f = x => x === Infinity ? "∞" : p2(x);
+    return { trades: s.n, wins: s.w, losses: s.l, win_rate: p2(s.wr), net: Math.round(s.net), profit_factor: f(s.pf), expectancy: Math.round(s.exp),
+      avg_win: Math.round(s.avgW), avg_loss: Math.round(s.avgL), avg_R: s.avgR == null ? null : p2(s.avgR), total_R: p2(s.sumR),
+      max_drawdown: Math.round(s.dd), max_drawdown_pct: p2(s.ddPct), max_win_streak: s.mw, max_loss_streak: s.ml, avg_hold_min: Math.round(s.hold) };
+  }
+
+  // ---------------- KZ 與 OB（只用目前位置以前的資料）----------------
+  async function levels() {
+    need(); await toEnd();
+    const t0 = Math.floor((S.cur - 18 * 3600) / 86400) * 86400 + 18 * 3600;   // 這個交易日 18:00 起
+    const ses = KZ.kz.map((z, i) => z.on ? `${i}:${z.ses}` : null).filter(Boolean).join(",");
+    const kd = await (await fetch("/api/kz?" + new URLSearchParams({ tf: 1, adj, sess: 0, from: t0 - 86400, cur: S.cur, ses, reset: KZ.reset, hl: 0 }))).json();
+    const m1 = await (await fetch("/api/bars?" + new URLSearchParams({ tf: 1, adj, sess: 0, cur: S.cur, limit: 1600 }))).json();
+    const kz = [];
+    for (const [i, a, b, top, bot] of kd.boxes) {
+      const z = KZ.kz[i], m = /-(\d{2})(\d{2})/.exec(z ? z.ses : ""), endMd = m ? ((+m[1] * 60 + +m[2] - 1) + 1440) % 1440 : null;
+      const done = b < S.cur || (endMd != null && Math.floor((b % 86400) / 60) === endMd);
+      if (a < t0 || !done) continue;                              // 只看今天、已經走完的 KZ
+      let hiT = null, loT = null;
+      for (let j = 0; j < m1.t.length; j++) {
+        if (m1.t[j] <= b) continue;
+        if (hiT == null && m1.h[j] >= top) hiT = m1.t[j];
+        if (loT == null && m1.l[j] <= bot) loT = m1.t[j];
+      }
+      kz.push({ name: KZ.kz[i] ? KZ.kz[i].name : "KZ" + i, from: tstr(a), to: tstr(b + 60), high: p2(top), low: p2(bot),
+        high_broken: hiT ? tstr(hiT) : null, low_broken: loT ? tstr(loT) : null });
+    }
+    let ob = null;
+    if (tf < 1440) {
+      const q = new URLSearchParams({ adj, tf, from: Math.max(bars[0].time, S.cur - 3 * 86400), cur: S.cur });
+      for (const k of OB_SERVER_KEYS) q.set(k, typeof OBS[k] === "boolean" ? (OBS[k] ? 1 : 0) : OBS[k]);
+      const d = await (await fetch("/api/obline?" + q)).json();
+      ob = { tf: TFN[tf], lines: d.lines.slice(-10).map(([bull, t1, , p]) => ({ side: bull ? "OB+" : "OB-", from: tstr(t1), price: p2(p) })),
+        retests: d.tris.slice(-10).map(([bull, t, , p, c]) => ({ side: bull ? "OB+ 回踩收下針" : "OB- 回踩收上針", time: tstr(t), ob_price: p2(p), close: p2(c) })) };
+    }
+    return { now: tstr(nowT()), kz, ob };
+  }
+
+  // ---------------- 回測管理 ----------------
+  async function newSession(start = "random", o = {}) {
+    let v = String(start).trim();
+    if (v === "random") v = randomStart().replace("T", " ");
+    const t = parseT(v); if (t == null) throw new Error("起點格式：YYYY-MM-DD HH:MM 或 random");
+    if (!(t > INFO.first + 86400 && t < INFO.last)) throw new Error("起點超出資料範圍（2010-06 ～ " + tstr(INFO.last).slice(0, 10) + "）");
+    busy();
+    const settings = Object.assign(clone(SET_DEFAULT), { inst: o.inst || "NQ", balance: +o.balance || 500000, comm: o.comm != null ? +o.comm : SET_DEFAULT.comm, slip: +o.slip || 0 });
+    const d = { id: newId(), name: o.name || `AI ${v.slice(0, 10)}`, created: Math.floor(Date.now() / 1000), adj: "0", start: t - 60, cur: t - 60,
+      tf: parseTf(o.tf) || tf, sessOnly: false, settings, pos: null, order: null, trades: [], drawings: [], seq: 0 };
+    await fetch("/api/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(d) });
+    closeSes();
+    await openSession(d.id);
+    return { state: state() };
+  }
+  async function sessions() {
+    const list = await (await fetch("/api/sessions")).json();
+    return { sessions: list.map(x => ({ id: x.id, name: x.name, now: x.cur ? tstr(x.cur) : null, trades: x.ntr ?? x.trades ?? null })) };
+  }
+  async function loadSession(id) { busy(); closeSes(); if (!(await openSession(id))) throw new Error("找不到這個回測"); return { state: state() }; }
+
+  // ---------------- 文字指令 ----------------
+  const HELP = `指令（時間一律紐約時間；價格用 0.25 的倍數）
+state                         目前狀態（時間、價格、帳戶、持倉、掛單）
+bars [n] [週期]               最近 n 根 K（預設 50 根、目前週期），例：bars 30 / bars 20 1h
+open                          下一根只出開盤價（可以用開盤價進場）
+next [n]                      往前走 n 根完整的 K（預設 1）；只有開盤價時先補完那根
+to YYYY-MM-DD HH:MM           快轉到某個時間（持倉、掛單照樣判斷）
+session                       快轉到下一個交易日 18:00 開盤前
+nextkz                        快轉到下一次當天 KZ 高／低被碰破
+tf 週期                       換圖表週期：1m 2m 3m 5m 10m 15m 30m 45m 1h 2h 4h 1d 1w
+buy 口數 [sl 價] [tp 價] [note 理由]     市價買進（有空單 = 平空）
+sell 口數 [sl 價] [tp 價] [note 理由]    市價賣出（有多單 = 平多）
+order buy|sell 口數 價格 [sl 價] [tp 價] [note 理由]   掛單（自動判斷限價／停損單，一次只能一張）
+cancel                        取消掛單
+sl 價|none    tp 價|none      設定／移除持倉（沒持倉就是掛單）的停損、停利
+be                            停損移到進場價
+close [口數]                  市價平倉（不寫 = 全部）
+note 文字                     備註：有持倉記在持倉（平倉後帶到紀錄），沒有就記在最後一筆交易
+trades [n]                    最近 n 筆交易紀錄（預設 20）
+stats                         統計（勝率、獲利因子、期望值、R、回撤…）
+levels                        今天已走完的 KZ 高低點（有沒有被破）、最近的 OB 線與回踩收針
+new random|YYYY-MM-DD HH:MM [name 名稱]   建立新回測並開始
+sessions      load id         列出／開啟已存的回測
+clear                         清空這個輸出框
+help                          這份說明`;
+  function kv(o) {   // 解析 "sl 21480 tp 21545 note 文字..."
+    const r = {}, w = o.slice();
+    while (w.length) {
+      const k = w.shift().toLowerCase();
+      if (k === "note" || k === "name") { r[k] = w.join(" "); break; }
+      if (["sl", "tp", "balance", "comm", "slip", "inst", "tf"].includes(k)) r[k] = w.shift();
+      else throw new Error("看不懂：" + k);
+    }
+    return r;
+  }
+  const $n = x => x == null ? "—" : (+x).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const $m = x => x == null ? "—" : (x >= 0 ? "+$" : "-$") + Math.abs(Math.round(x)).toLocaleString("en-US");
+  function fmtState(s) {
+    const L = [`時間 ${s.time} ${s.weekday}（紐約）　週期 ${s.tf}　價格 ${$n(s.price)}${s.phase === "open_only" ? "（只有開盤價）" : ""}　合約 ${s.contract || "—"}`,
+      `帳戶 $${s.balance.toLocaleString("en-US")}（權益 $${s.equity.toLocaleString("en-US")}，起始 $${s.balance_start.toLocaleString("en-US")}）　${s.inst} 每點 $${s.point_value}　已平倉 ${s.trades} 筆`];
+    const p = s.position;
+    L.push(p ? `持倉 ${p.side === "long" ? "多" : "空"} ${p.qty} 口 @ ${$n(p.entry)}（${p.time_in}）　停損 ${$n(p.sl)}　停利 ${$n(p.tp)}　未實現 ${$m(p.upnl)}（${p.pts} 點${p.R != null ? "，" + p.R + "R" : ""}）${p.note ? "　備註：" + p.note : ""}` : "持倉 無");
+    const o = s.order;
+    L.push(o ? `掛單 ${o.side === "buy" ? "買" : "賣"} ${o.qty} 口 ${o.type === "limit" ? "限價" : "停損單"} @ ${$n(o.price)}　停損 ${$n(o.sl)}　停利 ${$n(o.tp)}` : "掛單 無");
+    return L.join("\n");
+  }
+  function fmtTrades(r) {
+    if (!r.trades.length) return "還沒有交易";
+    const L = [`共 ${r.total} 筆，最近 ${r.trades.length} 筆：`, "#  方向 口  進場時間          進場價     出場時間          出場價     原因      點數     R      損益    MAE   MFE   備註"];
+    for (const x of r.trades) L.push([x.id, x.side === "long" ? "多" : "空", x.qty, x.time_in, $n(x.entry), x.time_out, $n(x.exit), x.reason, x.pts, x.R ?? "—", $m(x.pnl), x.mae, x.mfe, x.note].join("  "));
+    return L.join("\n");
+  }
+  function fmtResult(cmd, r) {
+    const ev = r.events && r.events.length ? "\n事件：" + r.events.join("；") : "";
+    switch (cmd) {
+      case "bars": {
+        const L = [`${r.tf} 最近 ${r.bars.length} 根（現在 ${r.now}）`, "時間              開         高         低         收"];
+        for (const b of r.bars) L.push(`${b.t}  ${$n(b.o)}  ${$n(b.h)}  ${$n(b.l)}  ${$n(b.c)}${b.status === "open_only" ? "  ←只有開盤價" : b.status === "forming" ? "  ←還沒走完" : ""}`);
+        if (r.next_open) L.push(`下一根開盤：${r.next_open.time} ${$n(r.next_open.open)}（圖表週期那根目前只有開盤價）`);
+        return L.join("\n");
+      }
+      case "trades": return fmtTrades(r);
+      case "stats": return Object.entries({ "筆數": r.trades, "勝/負": `${r.wins}/${r.losses}`, "勝率%": r.win_rate, "淨損益": $m(r.net), "獲利因子": r.profit_factor,
+        "期望值/筆": $m(r.expectancy), "平均獲利": $m(r.avg_win), "平均虧損": $m(-r.avg_loss), "平均R": r.avg_R ?? "—", "總R": r.total_R, "最大回撤": `$${r.max_drawdown} (${r.max_drawdown_pct}%)`,
+        "最大連勝/連敗": `${r.max_win_streak}/${r.max_loss_streak}`, "平均持有(分)": r.avg_hold_min }).map(([k, v]) => `${k}　${v}`).join("\n");
+      case "levels": {
+        const L = [`現在 ${r.now}`, "今天已走完的 KZ："];
+        if (!r.kz.length) L.push("（還沒有）");
+        for (const z of r.kz) L.push(`${z.name} ${z.from.slice(11)}–${z.to.slice(11)}　高 ${$n(z.high)}${z.high_broken ? "（" + z.high_broken.slice(11) + " 被破）" : "（未破）"}　低 ${$n(z.low)}${z.low_broken ? "（" + z.low_broken.slice(11) + " 被破）" : "（未破）"}`);
+        if (r.ob) {
+          L.push(`OB Line（${r.ob.tf}，最近 3 天）：`);
+          if (!r.ob.lines.length && !r.ob.retests.length) L.push("（沒有）");
+          for (const x of r.ob.lines) L.push(`${x.side} ${$n(x.price)}（起點 ${x.from}）`);
+          for (const x of r.ob.retests) L.push(`${x.time} ${x.side}　OB ${$n(x.ob_price)}　收 ${$n(x.close)}`);
+        }
+        return L.join("\n");
+      }
+      case "sessions": return r.sessions.map(x => `${x.id}　${x.name}　位置 ${x.now || "—"}`).join("\n") || "沒有已存的回測";
+      case "tf": return "週期 " + r.tf;
+      case "note": return `備註已記在 ${r.to}：${r.note}`;
+      case "nextkz": return `${r.hit.time} 碰到當天${r.hit.kz}${r.hit.side === "high" ? "高" : "低"} ${$n(r.hit.price)}\n` + fmtState(r.state) + ev;
+      case "close": return `平倉 #${r.trade.id} ${r.trade.qty} 口 @ ${$n(r.trade.exit)} ${$m(r.trade.pnl)}\n` + fmtState(r.state) + ev;
+      case "open": return (r.note ? r.note + "\n" : "") + fmtState(r.state) + ev;
+      default: return r.state ? fmtState(r.state) + ev : JSON.stringify(r);
+    }
+  }
+  async function run(line) {
+    const w = String(line).trim().split(/\s+/).filter(Boolean);
+    if (!w.length) return "";
+    const c = w.shift().toLowerCase();
+    let r;
+    switch (c) {
+      case "help": return HELP;
+      case "clear": out.textContent = ""; return null;
+      case "state": r = { state: state() }; break;
+      case "bars": r = /^\d+$/.test(w[0] || "") ? await getBars(w[0], w[1]) : await getBars(50, w[0]); break;
+      case "open": r = await open(); break;
+      case "next": r = await next(w[0] || 1); break;
+      case "to": r = await goTo(w.join(" ")); break;
+      case "session": r = await nextSession(); break;
+      case "nextkz": r = await nextKZ(); break;
+      case "tf": r = await setTimeframe(w[0]); break;
+      case "buy": case "sell": { const q = w.shift(); r = await market(c === "buy" ? 1 : -1, q, kv(w)); break; }
+      case "order": {
+        const s = (w.shift() || "").toLowerCase(); if (s !== "buy" && s !== "sell") throw new Error("用法：order buy|sell 口數 價格 [sl 價] [tp 價]");
+        const q = w.shift(), p = w.shift(); r = await order(s === "buy" ? 1 : -1, q, p, kv(w)); break;
+      }
+      case "cancel": r = cancel(); break;
+      case "sl": case "tp": r = setLevel(c, w[0]); break;
+      case "be": r = breakeven(); break;
+      case "close": r = await close(w[0]); break;
+      case "note": r = note(w.join(" ")); break;
+      case "trades": r = trades(w[0] || 20); break;
+      case "stats": r = stats(); break;
+      case "levels": r = await levels(); break;
+      case "new": { const a = w[0] === "random" ? [w.shift()] : [w.shift() + " " + (w.shift() || "")]; r = await newSession(a[0], kv(w)); break; }
+      case "sessions": r = await sessions(); break;
+      case "load": r = await loadSession(w[0]); break;
+      default: throw new Error("沒有這個指令：" + c + "（打 help 看全部）");
+    }
+    return fmtResult(c, r);
+  }
+
+  window.NQ = { help: () => HELP, state, bars: getBars, open, next, to: goTo, nextSession, nextKZ, tf: setTimeframe,
+    buy: (q, o) => market(1, q, o), sell: (q, o) => market(-1, q, o), order: (side, q, p, o) => order(side === "buy" || side > 0 ? 1 : -1, q, p, o),
+    cancel, sl: v => setLevel("sl", v), tp: v => setLevel("tp", v), breakeven, close, note, trades, stats, levels,
+    newSession, sessions, load: loadSession, run, version: "ai-2026-12-11a" };
+
+  // ---------------- 畫面上的指令列 ----------------
+  const css = document.createElement("style");
+  css.textContent = `
+  #aibox { position: fixed; left: 52px; bottom: 12px; width: min(620px, calc(100vw - 24px)); height: min(46vh, 420px); z-index: 20; display: none; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 30px rgba(0,0,0,.6); }
+  #aibox.on { display: flex; }
+  #aibox header { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+  #aibox header button { margin-left: auto; }
+  #ai_out { flex: 1; margin: 0; padding: 8px 10px; overflow: auto; white-space: pre; font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; color: var(--text); }
+  #ai_form { display: flex; gap: 6px; padding: 6px; border-top: 1px solid var(--border); }
+  #ai_in { flex: 1; background: var(--bg); border: 1px solid var(--border); padding: 6px 8px; cursor: text; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  #ai_go { background: var(--accent); color: #fff; }
+  #aibtn.on { background: var(--accent); color: #fff; }
+  @media (max-width: 760px) { #aibox { left: 6px; right: 6px; width: auto; bottom: calc(var(--mb) + var(--rb) + 6px); } }`;
+  document.head.appendChild(css);
+  const box = document.createElement("div");
+  box.id = "aibox";
+  box.innerHTML = `<header><span>🤖 AI 指令列（打 help 看全部指令）</span><span id="ai_busy"></span><button id="ai_x" title="收起">✕</button></header>
+    <pre id="ai_out" aria-live="polite"></pre>
+    <form id="ai_form"><input id="ai_in" autocomplete="off" spellcheck="false" placeholder="例：state / bars 30 / buy 1 sl 21480 tp 21545 / next"><button id="ai_go" type="submit">執行</button></form>`;
+  document.getElementById("app").appendChild(box);
+  const btn = document.createElement("button");
+  btn.id = "aibtn"; btn.title = "AI 指令列"; btn.textContent = "🤖";
+  const sb = document.getElementById("sesbtn");
+  sb.parentNode.insertBefore(btn, sb.nextSibling);
+  const out = document.getElementById("ai_out"), inp = document.getElementById("ai_in");
+  let hist = [], hi = 0, running = false;
+  function show(on) { box.classList.toggle("on", on); btn.classList.toggle("on", on); if (on) inp.focus(); try { localStorage.setItem("nq_ai_open", on ? "1" : "0"); } catch (e) {} }
+  btn.onclick = () => show(!box.classList.contains("on"));
+  document.getElementById("ai_x").onclick = () => show(false);
+  function print(text) { out.textContent += text + "\n\n"; const lines = out.textContent.split("\n"); if (lines.length > 600) out.textContent = lines.slice(-600).join("\n"); out.scrollTop = out.scrollHeight; }
+  document.getElementById("ai_form").onsubmit = async e => {
+    e.preventDefault();
+    const line = inp.value.trim(); if (!line || running) return;
+    inp.value = ""; hist.push(line); hi = hist.length; running = true; document.getElementById("ai_busy").textContent = "執行中…";
+    let res;
+    try { res = await run(line); } catch (err) { res = "錯誤：" + err.message; }
+    running = false; document.getElementById("ai_busy").textContent = "";
+    window.NQ_LAST = res;
+    if (res !== null) print("> " + line + "\n" + res);
+  };
+  inp.addEventListener("keydown", e => {
+    e.stopPropagation();                                          // 不要觸發圖表的快捷鍵
+    if (e.key === "ArrowUp" && hi > 0) { inp.value = hist[--hi]; e.preventDefault(); }
+    if (e.key === "ArrowDown") { hi = Math.min(hist.length, hi + 1); inp.value = hist[hi] || ""; e.preventDefault(); }
+  });
+  let want = /[?&]ai=1\b/.test(location.search);
+  try { if (localStorage.getItem("nq_ai_open") === "1") want = true; } catch (e) {}
+  if (want) show(true);
+  print("NQ 手動回測 AI 指令列（" + window.NQ.version + "）。打 help 看全部指令。");
+})();
+</script>
 </body>
 </html>
